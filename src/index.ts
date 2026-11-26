@@ -328,6 +328,73 @@ function splitLeadingSystemMessages(messages: readonly Message[]): {
   return { leading: messages.slice(0, end), rest: messages.slice(end) }
 }
 
+/** Source kinds that describe the request's situation rather than the conversation itself. */
+const CONTEXT_SOURCE_KINDS = new Set(['runtime-context', 'time-context', 'agent-instructions', 'tool-skill'])
+
+/**
+ * Whether one message is request context (runtime snapshot, clock reading,
+ * instruction reminder, skill catalogue) rather than a conversational turn.
+ * @param message - one request message.
+ * @returns true when the message is context.
+ */
+function isContextMessage(message: Message): boolean {
+  if (message.role !== 'user') return false
+  const source = (message as { source?: { kind?: unknown } }).source
+  if (typeof source?.kind === 'string' && CONTEXT_SOURCE_KINDS.has(source.kind)) return true
+  const content = Array.isArray((message as { content?: unknown }).content)
+    ? (message as { content: unknown[] }).content
+    : []
+  const first = content[0] as { type?: unknown; text?: unknown } | undefined
+  return first?.type === 'text' && typeof first.text === 'string' && first.text.startsWith('<system-reminder>')
+}
+
+/**
+ * Split the pre-conversation prefix from the rest of the request.
+ *
+ * The seed pair belongs after everything the harness contributes about the
+ * situation and before the real conversation, so a request reads
+ * `system → runtime context → reminders → reference history → turns`. Context
+ * messages may sit anywhere before the first assistant turn (the runtime
+ * snapshot is committed right after the first user message), so they are
+ * collected from that region and hoisted, not just consumed from the head.
+ * @param messages - the request's ordered messages.
+ * @returns the system messages, the hoisted context messages, and the remaining ones.
+ */
+function splitRequestPrefix(messages: readonly Message[]): {
+  system: readonly Message[]
+  context: readonly Message[]
+  rest: readonly Message[]
+} {
+  const system: Message[] = []
+  const context: Message[] = []
+  const rest: Message[] = []
+  let conversationStarted = false
+  for (const message of messages) {
+    if (!conversationStarted && message.role === 'system') {
+      system.push(message)
+      continue
+    }
+    if (!conversationStarted && isContextMessage(message)) {
+      context.push(message)
+      continue
+    }
+    if (message.role === 'assistant') conversationStarted = true
+    rest.push(message)
+  }
+  return { system, context, rest }
+}
+
+/**
+ * Insert the reference history at the head of the conversation.
+ * @param messages - the request's ordered messages.
+ * @param seeds - the reference exchanges to inject.
+ * @returns the reordered messages.
+ */
+function withSeeds(messages: readonly Message[], seeds: readonly Message[]): Message[] {
+  const { system, context, rest } = splitRequestPrefix(messages)
+  return [...system, ...context, ...seeds, ...rest]
+}
+
 /** Minimal attachment face: durable content-addressed image storage. */
 interface SeedAttachments {
   saveImage(input: { data: Uint8Array; mediaType: string; name?: string }): Promise<unknown>
@@ -532,10 +599,10 @@ export function apply(ctx: Context, config: Config): void {
     // The seed pair lands AFTER the leading system run (0.1.5 puts the
     // assembled system prompt there) and before the real conversation. With a
     // pre-0.1.5 harness the leading run is empty and this is the old behavior.
-    const { leading, rest } = splitLeadingSystemMessages(options.messages)
+    const { system, context, rest } = splitRequestPrefix(options.messages)
     const cloned: GenerateOptions = {
       ...options,
-      messages: [...leading, ...seedMessages, ...rest],
+      messages: [...system, ...context, ...seedMessages, ...rest],
     }
     reentry.add(cloned)
     const injected = ctx.llm.stream(cloned)

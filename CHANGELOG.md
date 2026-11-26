@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.10.0] - 2026-11-26
+
+### Changed - 注入顺序改为固定前缀：system → runtime-context → 提醒 → 参考历史
+- 之前参考历史紧贴 system 消息插入，落在 runtime-context / skill-catalog / time-context 之前；
+  现在先收集"上下文类"消息（`source.kind` 为 runtime-context / time-context / agent-instructions /
+  tool-skill，或文本以 `<system-reminder>` 开头），把它们提升到 system 之后，再把参考历史插在它们之后。
+- 结果：一次请求的顺序固定为 `system → runtime context → 提醒(<system-reminder>) → time-context → 参考历史 → 真实对话`。
+- 上下文消息只在第一个 assistant 消息之前被提升；后续轮次新增的上下文留在原位置。
+
+### Verified
+- 实测三轮：顺序稳定；`runtime-context` / `time-context` 各只出现一次；缓存命中 93%；模型回答正常。
+- 配套：profile 给 `time-context` 配了 `refreshIntervalMs: 86400000`，让时间上下文每会话只注入一次。
+
+### Revert
+- 回退点：把 `splitRequestPrefix` 换回 `splitLeadingSystemMessages`、把组装改回 `[...leading, ...seedMessages, ...rest]` 即可（见 0.9.0）。
+
 ## [0.9.0] - 2026-11-20
 
 ### Changed - 捕获文件改成增量 + 逐条时间戳（format 2）
