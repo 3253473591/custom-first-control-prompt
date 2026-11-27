@@ -1,0 +1,37 @@
+# 真实工具调用记录（取自会话 session-5f1cd853 第 14 轮，路径已中性化）
+#
+# 结构要点：
+#   - assistant 只有 thinking，正文为空：真实的"纯工具调用步"就是这样，pairProblem 允许
+#   - toolCalls[i].id / name / arguments 是模型实际发出的调用（write 写脚本、pwsh 跑脚本）
+#   - toolResults[i] 是宿主真实的返回（成功/失败、耗时、输出文本）
+#   - 一轮里多次调用时，每个 assistant 步骤一条 pair，按发生顺序排列
+#
+# 用法：整段贴进 profile 的 cordis.patch.yml，或只取 history 部分填进面板「配置编辑」。
+- id: custom-first-control-prompt
+  config:
+    sections: []
+    history:
+    - time: "2026-11-11T20:51:06+08:00"
+      user: "好"
+      assistantTime: "2026-11-11T20:51:17+08:00"
+      assistant: ""
+      assistantThinking: "用户说\"好\"，同意我继续跑比对。\n\n**任务**：把 seg1 表里的数字与 .block 里的 CAB 名字对齐。\n\n**计划**：\n1. 提取所有 .block 的 CAB 名字（已知）\n2. 提取 seg1 的数据\n3. 做交叉比对\n\n**关键**：需要找对应关系。\n\n**思路**：\n1. 如果表里有 65,346 条记录，而 .block 有 9901 个，每个 block 平均 6.6 个 CAB\n2. 65,346 ≈ 9901 × 6.6\n\n**所以**：每条记录可能对应一个 CAB 资源。\n\n**关键**：需要找到\"块号\"字段。\n\n**做**：\n1. 提取所有 CAB（从 .block）\n2. 提取 seg1 的记录\n3. 尝试各种字段组合，看能否匹配\n\n**但**：CAB 是 16 字节哈希，表里是 u32，对不上。\n\n**除非**：表里有哈希的截断版。\n\n**关键**：之前分析 .block 时，每个块有 CAB-xxxx（32 hex = 16 字节）。\n\n**表里是 u32（4 字节）。**\n\n**可能**：表里存的是**块索引**（0-9900），不是哈希。\n\n**做**：\n1. 假设表里某字段是块索引（0-9900）\n2. 检查每个字段的值域\n\n**之前**：\n- col0: max=731566\n- col1: max=731565\n- ...\n\n**731566 太大了**（不是 9901）。\n\n**所以**：不是块索引。\n\n**嗯。**\n\n**换个思路**：731566 接近什么？\n\n- 731566 可能是\"资源 ID\"\n- 或者\"哈希\"\n\n…"
+      toolCalls:
+        - id: "call_00_8o27EAdLRg1WcBamtYgi9161"
+          name: "write"
+          arguments: "{\"content\": \"\\\"\\\"\\\"\\n把 seg1 表和 .block 里的 CAB 做交叉比对\\n目标：找出表里的哪一位对应块号/资源号\\n\\\"\\\"\\\"\\nimport struct, os, glob, collections, re\\n\\nGAME = r\\\"D:\\\\miHoYo Launcher\\\\games\\\\Star Rail Game\\\"\\nASB = os.path.join(GAME, r\\\"StarRail_Data\\\\StreamingAssets\\\\Asb\\\\Windows\\\")\\nP = os.path.join(ASB, \\\"AsbV_dc1217f066d909047c6c574e46759def.bytes\\\")\\n\\n# ---------- 1. 收集所有 block 的 CAB ----------\\nblocks = sorted(glob.glob(os.path.join(ASB, \\\"*.block\\\")))\\nprint(f\\\"block files: {len(blocks):,}\\\")\\n\\ncab_re = re.compile(rb\\\"CAB-[0-9a-f]{32}\\\")\\ncab_list = []\\nblock_cabs = {}\\nfor fp in blocks:\\n    try:\\n        with open(fp, \\\"rb\\\") as f:\\n            data = f.read()\\n    except Exception:\\n        continue\\n    cabs = cab_re.findall(data)\\n    if cabs:\\n        block_cabs[os.path.basename(fp)] = cabs\\n        cab_list.extend(cabs)\\n\\nprint(f\\\"blocks with CAB: {len(block_cabs):,}\\\")\\nprint(f\\\"total CAB found: {len(cab_list):,}\\\")\\nif cab_list:\\n    print(f\\\"sample CAB: {cab_list[0].decode()}\\\")\\n\\n# ---------- 2. seg1 字段值域 ----------\\nd = open(P, \\\"rb\\\").read()\\nS1_OFF, S1_SIZE = 0x3A098, 9646010\\nseg = d[S1_OFF:S1_OFF+S1_SIZE]\\nN = len(seg)//4\\nvals = list(struct.unpack_from(f\\\"<{N}I\\\", seg, 0))\\nprint(f\\\"\\\\nseg1 u32: {N:,}\\\")\\n\\n# 按记录切分（用 marker）\\nMARK = (636, 635, 564)\\nstarts = []\\ni = 0\\nwhile i < N-3:\\n    if (vals[i], vals[i+1], vals[i+2]) == MARK:\\n        starts.append(i)\\n    i += 1\\nprint(f\\\"records: {len(starts):,}\\\")\\n\\n# 每条记录取\\\"变化区\\\"（前 23 固定，之后到 204 之前）\\nrecs = []\\nfor r in range(len(starts)):\\n    s = starts[r]\\n    e = starts[r+1] if r+1 < len(starts) else N\\n    rec = vals[s:e]\\n    recs.append(rec)\\n\\nprint(f\\\"\\\\n=== 记录尾部（从第 23 位开始）的样本 ===\\\")\\nfor r in range(12):\\n    print(f\\\"  rec{r:02d}: {recs[r][23:]}\\\")\\n\\n# ---------- 3. 检查：值域是否有接近 9901 或 65346 的 ----------\\nprint(\\\"\\\\n=== 关键数字检查 ===\\\")\\ntargets = {9901: \\\"block 数\\\", 65346: \\\"记录数\\\", len(cab_list): \\\"CAB 数\\\"}\\nprint(f\\\"  目标值: {targets}\\\")\\n\\n# 全 seg1 里找接近这些值的位置\\nfor t, label in targets.items():\\n    hits = [i for i, v in enumerate(vals) if v == t]\\n    print(f\\\"  {label}={t}: 出现 {len(hits)} 次  first={hits[:5]}\\\")\\n\\n# ---------- 4. 统计\\\"变化区\\\"的值域 ----------\\nprint(\\\"\\\\n=== 每条记录第 23~30 位的值域 ===\\\")\\nfor pos in range(23, 31):\\n    col = []\\n    for rec in recs:\\n        if len(rec) > pos:\\n            col.append(rec[pos])\\n    if not col:\\n        continue\\n    mn, mx = min(col), max(col)\\n    u = len(set(col))\\n    print(f\\\"  pos{pos}: n={len(col):<7,} min={mn:<8} max={mx:<8} uniq={u:<7} top={collections.Counter(col).most_common(3)}\\\")\\n\\n# ---------- 5. 检查 record 长度是否与 block 数量相关 ----------\\nprint(f\\\"\\\\n=== 记录数与块数的关系 ===\\\")\\nprint(f\\\"  记录数 / 块数 = {len(starts)/len(blocks):.3f}\\\")\\nprint(f\\\"  CAB 数 / 块数 = {len(cab_list)/len(blocks):.3f}\\\")\\n\", \"file_path\": \"D:\\\\workspace\\\\scripts\\\\cross_match.py\"}"
+      toolResults:
+        - content: "<path>D:\\workspace\\scripts\\cross_match.py</path>\n<type>file</type>\n<content>\nCreated file\n</content>"
+          isError: false
+          time: "2026-11-11T20:51:17+08:00"
+    - assistantTime: "2026-11-11T20:51:19+08:00"
+      assistant: ""
+      toolCalls:
+        - id: "call_00_ET_5zZBzEQef0m5DuEn6GOW1041"
+          name: "pwsh"
+          arguments: "{\"command\": \"cd \\\"D:\\\\workspace\\\\scripts\\\"; python cross_match.py 2>&1 | Select-Object -First 70\", \"description\": \"Cross-match seg1 table with block CABs\", \"timeoutMs\": 600000}"
+      toolResults:
+        - content: "block files: 9,893\r\nblocks with CAB: 9,892\r\ntotal CAB found: 978,560\r\nsample CAB: CAB-ab5d1e6efb571fe55d1178c5d512492f\r\n\r\nseg1 u32: 2,411,502\r\nrecords: 65,346\r\n\r\n=== 记录尾部（从第 23 位开始）的样本 ===\r\n  rec00: [11, 10, 3, 0, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33, 32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 280, 280, 499, 421, 423, 404, 389, 388, 280, 499, 421, 423, 404, 389, 388, 280, 499, 421, 423, 404, 389, 388, 280, 9, 5, 499, 421, 423, 404, 389, 388, 280, 499, 421, 423, 404, 389, 388, 280, 499, 421, 423, 404, 389, 388, 280, 499, 421, 423, 404, 389, 388, 280, 9, 8, 6, 5, 4, 499, 421, 423, 404, 389, 388, 280, 280, 280, 47, 499, 421, 423, 404, 389, 388, 280, 285, 7…"
+          isError: false
+          time: "2026-11-11T20:53:04+08:00"
+    includeSubagents: false

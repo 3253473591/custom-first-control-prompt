@@ -157,6 +157,8 @@ node tools/session-jsonl-to-yaml.mjs <session.v4.jsonl> --turn 9 --steps 12,52 -
 
 生成的样例见 `examples/session-76a36330-turn9.yml`（截图工具调用 + 图片结果 + 末轮思考与正文）。
 
+**真实工具调用样例**：`examples/session-5f1cd853-turn14.yml`——取自一次真实会话的一轮（`write` 写脚本 + `pwsh` 跑脚本），保留模型实际发出的 `toolCalls[].id/name/arguments` 与宿主真实的 `toolResults[].content`，路径已中性化为 `D:\workspace`。
+
 ## 按对话捕获（中间体）
 
 会话标题旁有一个 `● 捕获中` 按钮，**新对话默认开启**；点一下变成 `Ⅱ 已暂停`，只影响当前对话。

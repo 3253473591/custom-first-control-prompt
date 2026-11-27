@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.10.1] - 2026-11-27
+
+### Added - 真实工具调用样例
+- 新增 `examples/session-5f1cd853-turn14.yml`：取自真实会话的一轮（`write` 写脚本 + `pwsh` 跑脚本），
+  保留模型实际发出的 `toolCalls[].id/name/arguments` 与宿主真实的 `toolResults[].content`，
+  个人路径中性化为 `D:\workspace`；可作为"工具调用该长什么样"的参考历史。
+- README 两语补充该样例的说明。
+
 ## [0.10.0] - 2026-11-26
 
 ### Changed - 注入顺序改为固定前缀：system → runtime-context → 提醒 → 参考历史

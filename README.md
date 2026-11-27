@@ -138,7 +138,9 @@ Convert a real session log into this YAML:
 node tools/session-jsonl-to-yaml.mjs <session.v4.jsonl> --turn 9 --steps 12,52 --with-user
 ```
 
-See `examples/session-76a36330-turn9.yml` for a generated sample (screenshot tool call
+See `examples/session-5f1cd853-turn14.yml` for a **real** tool-call exchange (one `write` + one
+`pwsh` call with the model's actual arguments and the host's actual results, paths neutralized to
+`D:\workspace`). See `examples/session-76a36330-turn9.yml` for a generated sample (screenshot tool call
 with an image result plus a final reasoning + text turn).
 
 ## Per-conversation capture (intermediate artifact)
