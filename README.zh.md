@@ -2,33 +2,37 @@
 
 [English](README.md) | 中文
 
-部署方配置的提示词前缀。有序的系统提示词段渲染在部署 persona 之前，配置的 user/assistant 参考对话被注入到**每一个普通对话请求**中——作为真实的交替 user/assistant 消息前置在请求路径上（`llm/stream` 请求拦截；聊天日志里不出现种子消息，当前生效的配置以一条 `ignorable` 插件记录镜像到会话日志，可用 `dsh-session-yaml --emit-patch` 导出成可直接粘回 profile patch 的条目）。静态内容在每次请求中逐字节一致地渲染，从而保持前缀缓存复用。
+部署侧可配的提示词控制器，全部走**请求路径**而不是会话日志。三个能力，一套机制：
+
+| 能力 | 配置的是 |
+|---|---|
+| **系统段（sections）** | 有序的系统提示词片段，渲染在部署人格（persona）之前。 |
+| **参考历史（history）** | 固定的 user/assistant 对话，作为真实交替消息插到**每个普通对话请求**头部。 |
+| **标题接管（titlePrompt）** | 宿主的 `session-title` 辅助请求改用部署侧系统提示词 + 同一份参考历史，标题按会话语域来写，而不是凭一句赤裸的话。 |
+
+因为种子消息只存在于请求路径，日志里没有任何种子轮次：真实 turn 编号从 1 开始不冲突、fork 是普通副本、压缩无法遮蔽参考历史（每个请求都重新注入）。生效配置会作为 `ignorable` 插件记录按会话镜像一次，`dsh-session-yaml --emit-patch` 可据此还原成可直接粘贴的 profile patch 条目。静态内容每次渲染逐字节一致，前缀缓存复用不受影响。
 
 ## 安装
 
 ```bash
-# 从 GitHub 安装（推荐 — 构建产物已提交，无需构建审批）
+# 从 GitHub（推荐：产物已提交，无需构建审批）
 dsh plugin --profile web add github:WM-CODER/custom-first-control-prompt
 
-# 从 npm 安装
+# 从 npm
 dsh plugin --profile web add @wm-coders/dsh-custom-first-control-prompt
 
-# 从本地目录安装（开发用）
+# 本地目录（开发）
 dsh plugin --profile web add ./path/to/custom-first-control-prompt
 ```
 
-安装后重启 web 应用（`dsh --profile web` 或运行 `restart-web.ps1` / `restart-web.sh`）。
-
-卸载：
+装完重启 web（`dsh --profile web`，或 `restart-web.ps1` / `restart-web.sh`）。
 
 ```bash
+# 卸载
 dsh plugin --profile web remove @wm-coders/dsh-custom-first-control-prompt
 ```
 
-> 安装 / 部署 / 调试中遇到过的阻碍与测试方法见
-> [DEBUG-NOTES.zh.md](DEBUG-NOTES.zh.md)（web fail-loud 根因、同 id 重复 insert、
-> API 验证链路等，路径全部脱敏）；一键安装见 [INSTALL.md](INSTALL.md)；
-> 跨机完整实测流程见 [INSTALL-FULL.zh.md](INSTALL-FULL.zh.md)。
+> 部署坑位与验证链路：[DEBUG-NOTES.zh.md](DEBUG-NOTES.zh.md)（web fail-loud 根因、重复 id 插入、API 校验链，路径已脱敏）。一键安装：[INSTALL.md](INSTALL.md)。跨机器完整流程：[INSTALL-FULL.zh.md](INSTALL-FULL.zh.md)。
 
 ## 配置
 
@@ -40,136 +44,156 @@ dsh plugin --profile web remove @wm-coders/dsh-custom-first-control-prompt
       - name: house-rules
         order: -50
         text: |
-          …stable system text…
+          …稳定系统文本…
     history:
       - user: …
         assistant: …
+    titlePrompt:
+      injectHistory: true
+      targetWords: 5
+      targetCjkCharacters: 10
+      text: |
+        You name AI chat sessions. …
+        Aim for about {{targetWords}} words in non-CJK languages or {{targetCjkCharacters}} CJK characters.
     includeSubagents: false
 ```
 
+### `sections`
+
 | 键 | 默认值 | 含义 |
 |---|---|---|
-| `sections` | — | 有序的系统提示词片段。缺省或为空时不注册任何内容。 |
+| `sections` | — | 有序系统提示词片段；缺省或为空不注册任何内容。 |
 | `sections[].name` | 必填 | 条目名；注册表所见为 `custom-first-control-prompt:<name>`。 |
-| `sections[].order` | 必填 | 在全部段中的渲染位置。出厂约定：harness identity 为 −100，persona 为 0，工具指导为 100–199；小于 0 的值前置到 persona 之前。 |
+| `sections[].order` | 必填 | 在全部段中的渲染位置。出厂约定：harness identity −100、persona 0、工具指导 100–199；小于 0 前置到 persona 之前。 |
 | `sections[].enabled` | `true` | `false` 时条目保留在配置中但不注册。 |
-| `sections[].text` | 必填 | 静态段文本。不要放入时间戳等易变值：任何变化都会从首个变化的 token 起破坏前缀复用。 |
-| `history` | — | 注入到每个普通对话请求的有序 `user`/`assistant` 参考对话；两者文本都必须非空，且不得包含保留标签（大小写不敏感：`<user>`、`<assistant>`、`<exchange>`、`<custom-history` 及所有闭合标签）。缺省或为空时不注入。 |
-| `history[].assistantThinking` | — | 可选。该条 assistant 侧的**思维链示范**：注入的 assistant 消息会携带 `reasoning` 块（请求上送为 `reasoning_content`，推理模型在带工具的请求中会把它拼进上下文），正文（`assistant`）保持干净。不给则退回纯正文。同样不得包含保留标签；空值按未配置处理。 |
-| `history[].toolCalls` | — | 可选。该条 assistant 侧的**伪造工具调用**：每条生成一个原生 `tool-call` 内容块（`id` / `name` / `arguments` 三字段）。`arguments` 必须是合法 JSON 的**字符串**；`id` 必须是**常量**（建议 `seed-call-<条目号>-<调用号>`），每次请求都变会从首个变化的 token 起破坏前缀复用；`name` 要与当前请求 `tools` 数组里的名字一致，否则模型会困惑。 |
-| `history[].toolResults` | — | 可选。与 `toolCalls` 按**索引一对一**配对的结果，每条生成一条独立的 `role:'user'` + `source.kind='tool'` 消息（带配对 `toolCallId`）。**必须与 `toolCalls` 等长**：只造调用不造结果，OpenAI 兼容 provider 直接 400；多出的项会被忽略。`content` 就是模型读到的那段文本，`isError` 默认 `false`。 |
-| `includeSubagents` | `false` | `false` 时跳过 header meta 标记为 subagent 来源的会话。 |
+| `sections[].text` | 必填 | 静态段文本。不要放时间戳等易变值：任何变化都会从首个变化的 token 起破坏前缀复用。 |
 
-配置错误会使插件加载失败并指明出错条目：文本为空、section 重名或 order 非有限数。`sections` 的逐条问题（空名/重名/坏 order/空文本）与 `history` 的逐对问题（空文本/内嵌保留标签/toolCalls 与 toolResults 数量不匹配/id 重复或为空/arguments 非法 JSON）会**降级为跳过该条并告警**，不会拖垮整个插件树。
+### `history`
 
-> **伪造工具调用与纯文本伪装的区别**：把调用过程写成 `assistant` 正文里的文字，模型只是"读到一段关于调用的叙述"；配 `toolCalls` + `toolResults` 则是注入真实的内容块，provider 报文里会出现 `assistant.tool_calls` 与 `role:"tool"` 消息 —— 模型读到的是**自己发起过这次调用**。后者要求 `tools` 数组里确实注册着同名工具。
+| 键 | 默认值 | 含义 |
+|---|---|---|
+| `history` | — | 有序参考对话，插在每个普通对话请求之前；缺省或为空不注入。 |
+| `history[].user` | — | 用户侧文本。允许为空：此时只注入 assistant 侧（适合"只示范一次调用、不需要提问"）。 |
+| `history[].assistant` | 必填 | 助手侧文本。只有在配了 `toolCalls` 时才允许为空。 |
+| `history[].time` / `userTime` | — | 用户侧时间戳（ISO-8601 文本或 epoch 毫秒）；两者都给时 `userTime` 优先。 |
+| `history[].assistantTime` | — | 助手侧时间戳。 |
+| `history[].assistantThinking` | — | 助手侧思维链，作为真实 `reasoning` 块注入在正文之前。 |
+| `history[].toolCalls` | — | 伪造的原生 `tool-call` 块：`id` / `name` / `arguments`。`arguments` 必须是 JSON **字符串**；`id` 必须常量（每次请求都变会毁掉前缀复用）。 |
+| `history[].toolResults` | — | 与 `toolCalls` 按**索引**配对的结果，数量必须相等（只造调用不造结果，provider 直接报错）。 |
+| `history[].userImages` | — | 用户消息上的图片块：本地路径或 `data:` URL。 |
 
-## 注入机制
+两侧都不得包含保留标签（大小写不敏感）：`<user>`、`<assistant>`、`<exchange>`、`<custom-history` 及其闭合形式。
 
-参考对话在插件加载时一次性构建为交替的真实 `Message` 对象（深冻结、跨请求共享引用），随后在每个普通对话请求上由 `llm/stream` waterfall 监听器前置注入：
+### `titlePrompt`
 
-- **克隆重分发**：循环构建的请求是深冻结且带 loop 标记的（`markAgentLoopRequest(deepFreeze(...))`），从不被修改；监听器克隆请求、前置种子消息、经 `ctx.llm.stream` 重新分发。克隆体无 loop 标记，agent-loop 的日志重建不变式不适用于它，被丢弃的原请求只是 `deriveMessages()` 的纯投影。
-- **日志里没有种子消息**：种子只存在于请求路径——真实 turn 编号从 1 开始无冲突、fork 是普通副本、压缩无法遮蔽参考历史（每个请求都重新注入）。另每条会话写一条 `ignorable` 插件记录（`plugin:custom-first-control-prompt/injected`），内容是当前生效的完整配置（`sections` + `history` + `includeSubagents`）；它不进模型可见面、不改 turn 编号，日志读取器（dsh-session-yaml）可据此还原，并用 `--emit-patch` 输出可直接粘回 `cordis.patch.yml` 的条目——字段与本插件 `Config` 完全一致。
-- **范围过滤**：辅助调用（`purpose` 标记，如 session-title、compaction）与手工构造请求（无 `sessionId`）直接放行不注入；subagent 来源会话默认跳过（`includeSubagents: true` 开启）。
-- **面板验证**：聊天 transcript 看不到种子消息是预期行为；用面板「LLM 监听」直接查看注入后的真实请求（设置 → 「自定义优先控制提示词」→ LLM 监听，或对话输入框上方的 dock 条）。
+| 键 | 默认值 | 含义 |
+|---|---|---|
+| `titlePrompt` | — | 接管 `purpose: 'session-title'` 请求。缺省时标题请求原样放行（沿用宿主提示词）。 |
+| `titlePrompt.enabled` | `true` | `false` 时条目保留在配置中但不接管。 |
+| `titlePrompt.text` | 必填 | 标题请求的完整系统提示词。逐字使用，唯一下面两个占位符例外。 |
+| `titlePrompt.targetWords` | `5` | 替换 `{{targetWords}}`。 |
+| `titlePrompt.targetCjkCharacters` | `10` | 替换 `{{targetCjkCharacters}}`。 |
+| `titlePrompt.injectHistory` | `true` | 把参考历史（纯文本投影）插在宿主标题指令之前。 |
+| `titlePrompt.userTemplate` | `'{{message}}'` | **仅 `injectHistory: false`**：user 正文模板；`{{message}}` 换成真实第一句话，模板里没有占位符则把消息追加到下一行。 |
+| `titlePrompt.maxMessageBytes` | `2048` | **仅 `injectHistory: false`**：真实第一句话的 UTF-8 字节上限，超出截断并补 `…`。 |
 
-**验证注入生效**：新建会话并提问一个只有注入历史才能回答的问题（如「重复我们最早的那条用户消息」），模型答出配置内容即生效；聊天 transcript 里看不到种子消息（这是特性），会话日志里只有那条 `ignorable` 配置记录。
+### `includeSubagents`
 
-**面板保存的语义**：面板「配置编辑」保存向 profile `cordis.patch.yml` 写入**带 id 的定向覆盖**（非 insert，绝不与 bundle 层的行撞 id），只更新本插件核心行（`custom-first-control-prompt`）的配置，**保留文件里其它所有内容**——其它条目、注释、以及旧安装遗留的行。profile 无本插件行时，编辑器显示当前生效的组合配置（bundle 层默认值），保存即生成覆盖。
+`false`（默认）跳过 header 标记为 subagent 来源的会话。
 
-## 系统段
+### 失败行为
 
-每个启用的条目在插件加载时通过 `ctx.systemPrompt.section()` 注册，因此与出厂段完全一样参与每次组装：变量插值、scope 遮蔽与组装 waterfall 全部适用。静态配置文本在每次组装中渲染结果一致，这正是请求前缀保持可复用的原因。
+配置错误会让插件加载失败并指明出错条目：文本为空、section 重名、order 非有限数。逐条问题（空名/重名/坏 order/空文本）与逐对问题（两侧都空、内嵌保留标签、`toolResults` 数量不匹配、`id` 重复或为空、`arguments` 非法 JSON）会**降级为跳过该条并告警**，不拖垮插件树。
 
-## 模型体验
+## 请求路径注入机制
 
-### 部署系统段
+参考对话在插件激活时一次性构造成深冻结的交替 `Message`（跨请求按引用共享），再由 `llm/stream` waterfall 监听器插入：
 
-#### 模型所见
+- **克隆再派发** —— agent loop 构造的请求是深冻结并带标记的，监听器从不改原对象：克隆、插入种子、通过 `ctx.llm.stream` 重新派发。克隆不带 loop 标记，因此 loop 的日志还原不变式不适用；被丢弃的原对象只是一份 `deriveMessages()` 投影。
+- **日志里什么都没有** —— 会话日志只记录真实轮次。每个会话写一条 `ignorable` 插件记录（`plugin:custom-first-control-prompt/injected`），镜像 `sections`、`history`、`includeSubagents` 供日志读取器使用；它永不进入模型可见面。`titlePrompt` **不在**这条记录里（它作用于辅助请求，不作用于对话）。
+- **范围过滤** —— 手工构造请求（无 `sessionId`）直接放行；`compaction` 等带 `purpose` 的辅助调用永不注入；`session-title` 仅在配了 `titlePrompt` 时改写（见下）；subagent 来源会话默认跳过（`includeSubagents: true` 开启）。
+- **落点** —— 种子插在开头 `system` 消息与请求上下文（`runtime-context`、`<system-reminder>`、`time-context`、技能目录）之后，一次请求读作 `system → 运行时上下文 → 提醒 → 参考历史 → 真实轮次`。
 
-配置段的文本按各自配置的 order 位置渲染——默认在 persona 之前——由 [dsh-system-prompt](https://github.com/deepseek-ai/deepseek-harness) 与出厂段一起渲染。
+**验证注入**：新会话里问一个只有注入历史才能回答的问题（例如"复述我们最早的用户消息"）。模型引用了你配置的内容即证明生效。聊天记录里看不到种子消息是特性而非故障 —— 要看真实发出去的请求，用面板的 LLM 监听。
 
-#### Token 影响
+## 模型侧体验
 
-每个段在每次请求中重复出现，开销随渲染长度伸缩。
+### 系统段
 
-#### KV 缓存影响
+配置文本按 `order` 渲染，与 [dsh-system-prompt](https://github.com/deepseek-ai/deepseek-harness) 的出厂段并列。每段在每个请求都重复一次，任何改动都会从首个变化的 token 起破坏缓存复用。
 
-段文本、order 与启用集合渲染一致时前缀稳定。任何变化都可能从首个变化的系统提示词 token 起破坏复用。
+### 参考历史
 
-### 参考对话历史
-
-#### 模型所见
-
-每个普通对话请求的消息序列头部出现真实的交替消息——每个配置的 `user` 文本一条 user 消息、每个配置的 `assistant` 文本一条 assistant 消息：
+每个普通请求头部的真实交替消息 —— 一条 `user` 配一条 `assistant`：
 
 ```markdown
-[user]      configured user text 1
-[assistant] configured assistant text 1
-[user]      configured user text 2
-[assistant] configured assistant text 2
-[user]      the real prompt…
+[user]      配置的用户文本 1
+[assistant] 配置的助手文本 1
+[user]      真实提问…
 ```
 
-配置了 `assistantThinking` 的 assistant 侧会在正文前先携带思维链通道（`reasoning` 块）：
+每次请求固定一份：不随轮次累积，压缩也改变不了什么，因为每个请求都重新前置同一份冻结序列。参考历史在字节层面稳定地领先消息序列，前缀因此可复用。
 
-```markdown
-[user]      configured user text 2
-[assistant] <reasoning> configured thinking 2 </reasoning>
-[assistant] configured assistant text 2
+## 标题接管
+
+宿主用**另一次独立模型调用**生成会话标题（`dsh-session-title` → 标题提供者 → `prepareCall({ provider, model, maxTokens })`，不带 `tools`）。它的默认提供者只把会话的第一条人类消息塞进 JSON 框架，且**不注入**参考历史。在角色扮演部署里，这表现出来的不是拒绝，而是跑题的标题：
+
+| 真实第一句话 | 宿主默认产出的标题 |
+|---|---|
+| `早上好，老师。今天的课准备好了吗？` | `如何准备一场面试` |
+| `又来了？好吧，再来一轮。` | `如何缓解考试压力` |
+
+`titlePrompt` 改写的正是这条请求：
+
+1. **系统提示词** —— `titlePrompt.text` 顶掉宿主措辞；`{{targetWords}}` 与 `{{targetCjkCharacters}}` 会被替换，其余逐字。
+2. **输入** —— `injectHistory: true`（默认）时前置参考历史、宿主自己的标题指令留在最后，模型既读到语域又保持在"写标题"状态；`false` 时退化为「配置的指令 + 会话真实第一句话」（从日志读：首条 `source.kind === 'user'` 的 `user/message` 事件 —— runtime context、提醒、插件记录都不算）。
+3. **其余字段** —— `provider`、`model`、`maxTokens`、`signal`、`purpose` 原样带过；克隆与其它拦截路径一样重新派发。
+
+**为什么历史是纯文本投影。** 标题请求派发时没有 `tools` schema，provider 收到没有配套定义的 `tool_calls` 可能直接拒收。所以投影只保留 user/assistant 正文（含时间戳），丢掉 `reasoning` 块、`tool-call` 块与 tool-result 消息。约 20 条正文的参考历史投影后约 6000 字符，折合约 4k 输入 token，每个会话标题只付一次。
+
+**模型实际收到**（真实 profile、一个参考会话）：
+
+```
+system  : <titlePrompt.text，占位符已替换>
+messages: [user] 参考对话 1 … [assistant] 参考对话 N
+          [user] Generate the session title from this JSON array of human messages: […]
 ```
 
-`reasoning` 块对 deepseek 适配器序列化为 `reasoning_content`：带 `tools` 的请求（agent 普通对话请求）会把历史 `reasoning_content` 拼进上下文，因此参考思维链真实可见于模型；不带 `tools` 的辅助请求本插件不注入，不受影响。
+**日志注意点。** `session/title-llm-request` 是宿主在**派发之前**写入的，记录的是宿主原本的系统提示词与输入；改写发生在下游 `llm/stream` 路径上。要核对真正发出去的报文，用面板的请求捕获或抓包。
 
-#### Token 影响
-
-每请求固定 1 份参考对话（不随轮次累积，压缩也不影响——每个请求重新前置同一份冻结消息序列）。
-
-#### KV 缓存影响
-
-参考对话放在消息序列首位且字节稳定，请求前缀保持可复用。
+**调参。** 标题又滑回"给建议"的口吻，就收紧 `titlePrompt.text`（明说材料可能是虚构、禁止回答或续写、禁止拒绝）；模型把历史当活对话续写，就把 `injectHistory` 设为 `false` 做对照。
 
 ## 时间、思考、正文、工具调用、结果
 
-一条参考对话可以复刻真实会话的五要素：
+一对参考对话可以镜像真实 transcript 的各部分：
 
-| 字段 | 位置 | 作用 |
+| 字段 | 侧 | 含义 |
 |---|---|---|
-| `time` / `userTime` | 用户侧 | 用户消息时间戳 |
-| `assistantTime` | assistant 侧 | 助手消息时间戳 |
-| `assistantThinking` | assistant 侧 | 思考（reasoning 块） |
-| `assistant` | assistant 侧 | 正文（可为空：纯工具调用步） |
-| `toolCalls[]` | assistant 侧 | 工具命令（原生 tool-call 块） |
-| `toolResults[]` | 与调用按索引配对 | 返回结果，可带 `time` 与 `images` |
-| `userImages[]` | 用户侧 | 用户消息里的图片块 |
+| `time` / `userTime` | user | 用户消息时间戳 |
+| `assistantTime` | assistant | 助手消息时间戳 |
+| `assistantThinking` | assistant | 思维链（`reasoning` 块） |
+| `assistant` | assistant | 可见正文（纯工具调用步允许为空） |
+| `toolCalls[]` | assistant | 原生 `tool-call` 块 |
+| `toolResults[]` | 按索引配对 | 结果，可带 `time` 与 `images` |
+| `userImages[]` | user | 用户消息上的图片块 |
 
-时间戳取 ISO-8601（建议带偏移）或 epoch 毫秒，注入时渲染成该消息正文的第一行
-`[YYYY-MM-DD HH:mm:ss ±HH:MM]`（dsh 的 `Message` 没有时间字段，时间只能以文本形式
-让模型看到；ISO 文本保留你写的墙钟与偏移，不做时区换算）。图片取本地路径或
-`data:` URL，加载时写入 attachments 存储并生成真实 image 块，缺失或类型不支持只
-丢弃该张图并告警。
+时间戳接受 ISO-8601 文本（建议带偏移）或 epoch 毫秒，渲染成该消息正文首行 `[YYYY-MM-DD HH:mm:ss ±HH:MM]` —— dsh 的 `Message` 没有时间字段，时间只能以文本进入模型（ISO 文本保留你写的墙钟与偏移，不做时区换算）。图片接受本地路径或 `data:` URL，经附件服务落成内容寻址的图片块；文件缺失或格式不支持只损失那张图并告警。
 
-把真实会话转成这种 YAML：
+把真实会话日志转成这份 YAML：
 
 ```bash
 node tools/session-jsonl-to-yaml.mjs <session.v4.jsonl> --turn 9 --steps 12,52 --with-user
 ```
 
-生成的样例见 `examples/session-76a36330-turn9.yml`（截图工具调用 + 图片结果 + 末轮思考与正文）。
+`examples/session-5f1cd853-turn14.yml` 是一轮**真实**工具调用（`write` + `pwsh`，模型的实际参数、宿主的真实结果，路径已中性化为 `D:\workspace`）；`examples/session-76a36330-turn9.yml` 是生成样例（截图工具调用 + 图片结果 + 带思维链的收尾轮）。
 
-**真实工具调用样例**：`examples/session-5f1cd853-turn14.yml`——取自一次真实会话的一轮（`write` 写脚本 + `pwsh` 跑脚本），保留模型实际发出的 `toolCalls[].id/name/arguments` 与宿主真实的 `toolResults[].content`，路径已中性化为 `D:\workspace`。
+## 逐会话捕获（中间产物）
 
-## 按对话捕获（中间体）
-
-会话标题旁有一个 `● 捕获中` 按钮，**新对话默认开启**；点一下变成 `Ⅱ 已暂停`，只影响当前对话。
-
-每次普通对话请求都会把该对话的**有效提示词 + 消息序列**追加写到
+对话标题旁有一个 `● Capturing` 按钮；**新会话默认开启捕获**，点一下只暂停该会话（`Ⅱ Paused`）。每个普通请求**追加**写一次生效的系统提示词与消息序列：
 
 ```
 <profile>/cfcp-captures/<sessionId>.yml
 ```
-
-形如：
 
 ```yaml
 sessionId: "session-…"
@@ -182,32 +206,24 @@ system: |-
 messages:
   - role: "user"
     text: |-
-      真实用户消息
+      一条真实用户消息
   - role: "assistant"
     thinking: |-
-      …思考…
+      …思维链…
     text: |-
-      …正文…
+      …可见正文…
     toolCalls:
       - name: "read"
         arguments: '{"file_path":"…"}'
 ```
 
-同一对话的捕获**一直叠加且不重复**（`format: 2`）：
+同一会话累积文档而不重复（`format: 2`）：`kind: request` 只含本次请求新增的消息（各自带 `id` 与 `time`）；`kind: response` 含该轮助手输出（`thinking` / `assistant` / `toolCalls` / `finish`）；进度写在 `<capture>.state.json`，重启后接着写而不是重来。旧文件用 `node tools/compact-capture.mjs <file> --write` 压缩。每个请求是一份以 `---` 分隔的 YAML 文档，`request: N` 的序号从文件里已有文档续上。
 
-- `kind: request`：这次请求新增的消息（`newMessages`），每条带 `id` 与 `time`；文件里已有的前缀不再重写，``previousMessages`` / ``totalMessages`` 说明它接在哪
-- `kind: response`：这一轮的助手输出（`thinking` / `assistant` / `toolCalls` / `finish`），带 `time`
-- 进度写在 `<capture>.state.json`，重启后接着写
-- 旧格式文件可用 `node tools/compact-capture.mjs <file> --write` 压缩成新格式
+捕获永不写 `cordis.patch.yml`（只有显式面板保存才动 profile patch）。把捕获喂给 `tools/session-jsonl-to-yaml.mjs`，或手写一个 `history` 片段，就能把它当作种子参考历史复用。
 
-同一对话的捕获**一直叠加**：每份请求是一份 YAML 文档（`---` 分隔），文档里的 `request: N` 是序号（重启后按文件里已有的文档数续号）。
+## YAML 块标量
 
-这是**中间体**：捕获从不写 `cordis.patch.yml`（只有面板里手动保存配置才会动 profile patch）。
-想把它变成注入用的参考历史，用 `tools/session-jsonl-to-yaml.mjs` 或手写 `history` 片段。
-
-### YAML 块标量
-
-面板的 patch 读取器同时接受内联标量与块标量，下面两种写法等价：
+面板的 patch 读取器同时接受行内标量与块标量：
 
 ```yaml
 text: "第一行\n第二行"
@@ -219,28 +235,26 @@ text: |-
   第二行
 ```
 
-`|`、`|-`、`|+`、`>`、`>-` 与缩进指示符（`|2`）都支持；完整样例见 `examples/block-scalars.yml`。
-注意：面板**保存**时统一用内联标量重写（内容不变，标量样式会被规范化）。
+支持 `|`、`|-`、`|+`、`>`、`>-` 与显式缩进指示（`|2`）；完整样例见 `examples/block-scalars.yml`。面板**保存**会把值写回行内标量：内容保留，标量风格被归一化。
+
+## 面板保存语义
+
+配置编辑器写入的是 profile `cordis.patch.yml` 里的**按 id 定向的覆盖** —— 绝不写 `- insert:` 行（那会与 bundle 层重复同一个 id，导致整个 web 起不来）。它只替换核心那一行的 `config:` 映射，其余全部保留：其他条目、注释、遗留行。
+
+在这一行内部，编辑器会渲染 `sections`、`history`、`includeSubagents`；它**不渲染**的配置 —— `titlePrompt` 及其注释 —— 会**原样保留**到重写后的行里，因此从面板保存不会静默关掉标题接管。当 profile patch 里还没有这一行时，编辑器展示合成后的配置（bundle 层默认值），保存时才创建覆盖。
 
 ## 已知限制与延后工作
 
-- **聊天界面看不到参考历史** — 种子只存在于请求路径，会话 UI 既不显示交替消息也不显示框架行；生效配置以 `ignorable` 插件记录（`appendPluginRecord`，需要 harness >= 0.2）镜像进会话日志，内容是可直接粘回 profile patch 的 `Config`，旧版 harness 则不写记录。
-- **种子文本是模型可见的参考材料** — 部署方应将其视为模型读取的提示词文本，而非可信通道。
-- **不支持会话中段修改** — 配置变更在 web 重启后对新请求生效；合规的"静止时编辑"应追加带 source seq 引用的 surface 替换事件，已延后。
+- **聊天 UI 永远看不到参考历史** —— 种子只在请求路径上。生效配置会以 `ignorable` 插件记录镜像进会话日志（harness ≥ 0.2），`dsh-session-yaml --emit-patch` 可还原成可粘贴条目；更早的 harness 没有这条记录。`titlePrompt` 不在该记录内。
+- **标题改写不会体现在会话日志里** —— 宿主在派发前就记录了自己那份请求，见上文注意点。
+- **种子文本是模型可见的参考材料** —— 当作模型会读的提示词文本，而不是受信通道。
+- **不支持会话中途热改** —— 配置改动在重启后对新请求生效；符合不变式的"静默期编辑"表面替换事件仍是延后工作。
+- **标题成本** —— `injectHistory: true` 时每个会话标题要付一次参考历史大小的输入（约 20 条历史约 4k token）。按量计费的部署可以设为 `false`。
 
-## FAQ：插件是怎么进入组合的？
+## FAQ：插件怎么进入组合
 
-包声明了 `dsh.bundle`（包内 `cordis.patch.yml`），`dsh plugin add` 的对账会把这个
-bundle 层激活进组合——**核心行 `custom-first-control-prompt`（服务端逻辑：系统段、
-参考历史注入）出现**，无需手写任何 patch 行。浏览器面板（设置页、dock、
-LLM 监听）通过包的 `dsh.client` 声明自动发现——不需要单独的面板行。
-卸载 `dsh plugin remove` 会把依赖与 bundle 层一起移除。
+包内声明了 `dsh.bundle`（自带 `cordis.patch.yml`），`dsh plugin add` 的 reconciliation 会激活这个 bundle 层 —— **核心行 `custom-first-control-prompt` 自动出现，无需手写任何 patch 行**。浏览器面板（设置页、dock、LLM 监听）通过包的 `dsh.client` 声明被自动发现，UI 半边不需要单独的行。`dsh plugin remove` 会把依赖和 bundle 层一起撤掉。
 
-- **自定义配置**：不要复制 `- insert:` 行。在 profile 的 `cordis.patch.yml` 写
-  **带 id 的定向 patch**（非 insert）覆盖 bundle 行的 config（后写胜出），样例见
-  `cordis.patch.yml.template`；面板「配置编辑」保存生成的正是这种覆盖。
-- **离线 junction 安装**没有经过对账，bundle 层不会激活——`install.ps1 -Offline`
-  会把同样的两行写进 profile patch 代替。
-- **重复 id 警告**：bundle 层已带这两行后，profile patch 里若还有旧安装遗留的
-  `- insert:` 同 id 行 = **根列表重复 → web fail-loud 起不来**；`uninstall.ps1`
-  会外科式清理这两种残留。
+- **自定义** —— 永远不要复制一条 `- insert:`。在 profile `cordis.patch.yml` 里写**按 id 定向（非 insert）**的 patch 覆盖 bundle 行的 config（后者胜出）；样例见 `cordis.patch.yml.template`，面板编辑器保存的正是这种形式。
+- **离线 junction 安装** 会跳过 reconciliation，bundle 层不会激活 —— `install.ps1 -Offline` 会把同样的两行直接写进 profile patch。
+- **重复 id 警告** —— bundle 层带上行之后，profile patch 里任何遗留的同 id `- insert:` 行（手工安装时代留下的）都是**根列表重复，web 直接起不来**；`uninstall.ps1` 会精确剥离两种形态。

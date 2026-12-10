@@ -878,6 +878,67 @@ export class PanelService extends TypertRemoteService {
       + `    includeSubagents: ${includeSubagents ? 'true' : 'false'}\n`
   }
 
+  /** Config keys this editor renders and rewrites; every other key is preserved verbatim. */
+  private static readonly KNOWN_CONFIG_KEYS: ReadonlySet<string> = new Set([
+    'sections',
+    'history',
+    'includeSubagents',
+  ])
+
+  /**
+   * Collect the config sub-blocks this editor does not render (currently
+   * `titlePrompt`, plus any comment lines trailing them) so a panel save does
+   * not silently delete configuration it cannot display.
+   *
+   * The profile override replaces the whole `config:` mapping, so re-emitting
+   * only `sections` / `history` / `includeSubagents` would drop `titlePrompt`
+   * the moment the operator touched any field in the editor — the title
+   * takeover would then quietly stop. Lines are returned verbatim, keeping the
+   * indentation they had inside the existing row.
+   * @param block - the existing core row's lines, from its `- id:` line to the next sibling entry.
+   * @returns the preserved lines, in file order.
+   */
+  private static preserveUnknownConfig(block: readonly string[]): string[] {
+    const out: string[] = []
+    let keyIndent = -1
+    let skip = false
+    for (const line of block) {
+      const trimmed = line.trim()
+      const indent = (line.match(/^\s*/)?.[0] ?? '').length
+      if (keyIndent === -1) {
+        // Anchor on `config:`: its child keys sit two columns deeper. A row
+        // without a `config:` mapping has nothing to preserve.
+        if (trimmed === 'config:') keyIndent = indent + 2
+        continue
+      }
+      if (trimmed === '' || trimmed.startsWith('#')) {
+        if (!skip) out.push(line)
+        continue
+      }
+      if (indent < keyIndent) continue
+      const key = /^([A-Za-z_][\w-]*)\s*:/.exec(trimmed)?.[1]
+      if (indent === keyIndent && key !== undefined) {
+        skip = PanelService.KNOWN_CONFIG_KEYS.has(key)
+        if (!skip) out.push(line)
+        continue
+      }
+      if (!skip) out.push(line)
+    }
+    return out
+  }
+
+  /** Splice preserved config lines back into a rendered row, ahead of `includeSubagents`. */
+  private static insertPreservedConfig(core: string, preserved: readonly string[]): string {
+    if (preserved.length === 0) return core
+    const lines = core.split('\n')
+    let at = -1
+    for (let i = lines.length - 1; i >= 0; i--) {
+      if (lines[i]!.trim().startsWith('includeSubagents:')) { at = i; break }
+    }
+    if (at === -1) return [...lines, ...preserved].join('\n')
+    return [...lines.slice(0, at), ...preserved, ...lines.slice(at)].join('\n')
+  }
+
   private static buildPatch(config: PanelConfigView | undefined): string {
     return '# Your patch layer for this dsh profile, applied after every bundle layer:\n'
       + '# a top-level YAML array of loader patch entries (id-targeted config\n'
@@ -931,7 +992,10 @@ export class PanelService extends TypertRemoteService {
       if (trimmed.startsWith('- ') && (line.match(/^\s*/)?.[0] ?? '').length <= indent) break
       end++
     }
-    return [...lines.slice(0, coreIdx), core, ...lines.slice(end)].join('\n')
+    // Config this editor cannot render (titlePrompt, ...) survives the rewrite:
+    // the replacement row is id-targeted and replaces the whole `config:` mapping.
+    const preserved = PanelService.preserveUnknownConfig(lines.slice(coreIdx, end))
+    return [...lines.slice(0, coreIdx), PanelService.insertPreservedConfig(core, preserved), ...lines.slice(end)].join('\n')
   }
 
   private async readPatch(): Promise<PanelConfigReadResult> {

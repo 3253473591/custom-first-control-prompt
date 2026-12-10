@@ -21,12 +21,16 @@ import z from '@deepseek-ai/schemastery'
 import * as dshSession from '@deepseek-ai/dsh-session'
 import type { Session } from '@deepseek-ai/dsh-session'
 import { readFile } from 'node:fs/promises'
+import { createUserMessage, freezeMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, GenerateOptions, Message } from '@deepseek-ai/dsh-llm'
 import type { HistoryPair, SeedTime } from './seed.ts'
 import { buildSeedMessages, TRANSCRIPT_RESERVED_TAGS } from './seed.ts'
 import { PanelService } from './panel.ts'
 
 export * from './seed.ts'
+// Exported for tests and for hosts that drive panel writes directly; the plugin
+// itself registers the instance as `custom-first-control-prompt-panel`.
+export { PanelService } from './panel.ts'
 
 /** Cordis plugin name, also the plugin attribution on the injected messages. */
 export const name = 'custom-first-control-prompt'
@@ -63,8 +67,49 @@ export interface Config {
   sections?: SectionEntry[]
   /** Reference exchanges injected ahead of every conversation request; absent or empty injects nothing. */
   history?: HistoryPair[]
+  /**
+   * Session-title takeover. When present, every `purpose: 'session-title'`
+   * request is rewritten: the system prompt becomes {@link TitlePromptConfig.text}
+   * and — by default — the same reference history the conversation requests get
+   * is prepended, so the title model reads the session's actual register
+   * instead of a bare user sentence it may answer or refuse.
+   */
+  titlePrompt?: TitlePromptConfig
   /** `false` skips sessions whose header marks subagent origin. */
   includeSubagents?: boolean
+}
+
+/** Title-request takeover configuration. */
+export interface TitlePromptConfig {
+  /** `false` keeps the entry in configuration without rewriting title requests. */
+  enabled?: boolean
+  /**
+   * Exact system prompt for the title request. Used verbatim except for two
+   * optional placeholders — `{{targetWords}}` and `{{targetCjkCharacters}}` —
+   * which are replaced from the fields below.
+   */
+  text: string
+  /** Non-CJK word target substituted for `{{targetWords}}`. Default `5`. */
+  targetWords?: number
+  /** CJK character target substituted for `{{targetCjkCharacters}}`. Default `10`. */
+  targetCjkCharacters?: number
+  /**
+   * Prepend the configured reference history (text-only projection: reasoning,
+   * tool calls and tool results are dropped, so the title request needs no
+   * `tools` schema) ahead of the host's own title instruction. Default `true`.
+   *
+   * `false` falls back to the single-message form: the custom instruction plus
+   * the session's REAL first human message as the only user turn.
+   */
+  injectHistory?: boolean
+  /**
+   * User-turn template used only when `injectHistory` is `false`. `{{message}}`
+   * is replaced by the real first human message; a template without the
+   * placeholder gets the message appended on its own line. Default: the bare message.
+   */
+  userTemplate?: string
+  /** UTF-8 byte cap for the first human message in the non-history form; longer text is truncated with `…`. */
+  maxMessageBytes?: number
 }
 
 /** Cordis config schema; semantic checks beyond the schema run in {@link apply}. */
@@ -102,6 +147,15 @@ export const Config: z<Config> = z.object({
       images: z.array(z.string()).default([]),
     })).default([]),
   })),
+  titlePrompt: z.object({
+    enabled: z.boolean().default(true),
+    text: z.string().required(),
+    targetWords: z.number().step(1).min(1).default(5),
+    targetCjkCharacters: z.number().step(1).min(1).default(10),
+    injectHistory: z.boolean().default(true),
+    userTemplate: z.string().default('{{message}}'),
+    maxMessageBytes: z.number().step(1).min(1).default(2048),
+  }),
   includeSubagents: z.boolean().default(false),
 })
 
@@ -468,6 +522,216 @@ async function resolveSeedImages(ctx: Context, pairs: readonly HistoryPair[]): P
   return resolved
 }
 
+/** One resolved title-request takeover policy. */
+interface ResolvedTitlePrompt {
+  readonly text: string
+  readonly injectHistory: boolean
+  readonly userTemplate: string
+  readonly maxMessageBytes: number
+}
+
+/** Resolve the optional title-request takeover policy; absent or disabled yields undefined. */
+function resolveTitlePrompt(config: TitlePromptConfig | undefined): ResolvedTitlePrompt | undefined {
+  if (config === undefined || config.enabled === false || config.text.trim().length === 0) return undefined
+  return {
+    text: config.text
+      .replaceAll('{{targetWords}}', String(config.targetWords ?? 5))
+      .replaceAll('{{targetCjkCharacters}}', String(config.targetCjkCharacters ?? 10)),
+    injectHistory: config.injectHistory !== false,
+    userTemplate: config.userTemplate ?? '{{message}}',
+    maxMessageBytes: config.maxMessageBytes ?? 2048,
+  }
+}
+
+/**
+ * Text-only projection of the seed messages for a title request.
+ *
+ * Drops reasoning blocks, tool-call blocks, and tool-result messages: a title
+ * request is dispatched through `prepareCall({provider, model, maxTokens})` with
+ * no `tools` schema, and a provider that receives `tool_calls` without it is
+ * free to 400. What survives is the alternating user/assistant transcript the
+ * title model actually needs to read the session's register.
+ * @param messages - the request-path seed messages.
+ * @returns the frozen user/assistant text-only transcript.
+ */
+function textOnlyHistory(messages: readonly Message[]): Message[] {
+  const out: Message[] = []
+  for (const message of messages) {
+    if (message.role !== 'user' && message.role !== 'assistant') continue
+    const source = (message as { source?: { kind?: unknown } }).source
+    if (source?.kind === 'tool') continue
+    const text = textOfBlocks(message.content)
+    if (text.trim().length === 0) continue
+    out.push(freezeMessage({
+      ...message,
+      content: [{ type: 'text', text }] as ContentBlock[],
+    }))
+  }
+  return out
+}
+
+/** Concatenate the text blocks of one model-facing content list. */
+function textOfBlocks(content: unknown): string {
+  if (!Array.isArray(content)) return ''
+  const parts: string[] = []
+  for (const block of content) {
+    if (block === null || typeof block !== 'object') continue
+    const typed = block as { type?: unknown; text?: unknown }
+    if (typed.type !== 'text' || typeof typed.text !== 'string') continue
+    parts.push(typed.text)
+  }
+  return parts.join('\n')
+}
+
+/** DSH's own title framing: `Generate the session title from this JSON array of human messages:\n[...]`. */
+const TITLE_FRAME_PATTERN = /human messages:\s*(\[[\s\S]*\])\s*$/
+
+/**
+ * Recover the first framed human message from a title request body.
+ *
+ * Provider-independent fallback for the case where the session log is
+ * unavailable; the log read in {@link firstHumanMessageText} is authoritative.
+ */
+function firstFramedMessage(text: string): string | undefined {
+  const match = TITLE_FRAME_PATTERN.exec(text)
+  if (match === null) return undefined
+  try {
+    const parsed: unknown = JSON.parse(match[1]!)
+    if (!Array.isArray(parsed)) return undefined
+    for (const item of parsed) {
+      if (item === null || typeof item !== 'object') continue
+      const candidate = (item as { text?: unknown }).text
+      if (typeof candidate === 'string' && candidate.trim().length > 0) return candidate
+    }
+    return undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * The session's real first human message.
+ *
+ * Read from the log exactly the way the session-title service reads it
+ * (`user/message` events whose `source.kind` is `user`): runtime context,
+ * reminders, and plugin records never qualify, and the reference history never
+ * enters the log at all — so this is the operator's own first sentence, never a
+ * fabricated turn.
+ * @param ctx - plugin context, used for the session store.
+ * @param options - the title request being rewritten.
+ * @returns the first human message text, or undefined when none is readable.
+ */
+function firstHumanMessageText(ctx: Context, options: GenerateOptions): string | undefined {
+  const sessionId = options.sessionId
+  if (sessionId !== undefined) {
+    const session = ctx.sessions.get(sessionId)
+    if (session !== undefined) {
+      // oxlint-disable-next-line typescript/no-deprecated -- the log is the only source of the real first message
+      for (const event of session.snapshotEvents()) {
+        if (event.type !== 'user/message') continue
+        const data = event.data as { source?: { kind?: unknown }; content?: unknown }
+        if (data.source?.kind !== 'user') continue
+        const text = textOfBlocks(data.content).trim()
+        if (text.length > 0) return text
+      }
+    }
+  }
+  for (const message of options.messages) {
+    if (message.role !== 'user') continue
+    const framed = firstFramedMessage(textOfBlocks(message.content))
+    if (framed !== undefined) return framed.trim()
+  }
+  return undefined
+}
+
+/** Truncate to a UTF-8 byte budget without splitting a code point. */
+function truncateUtf8(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text
+  let bytes = 0
+  let out = ''
+  for (const char of text) {
+    const size = Buffer.byteLength(char, 'utf8')
+    if (bytes + size > maxBytes - 1) break
+    bytes += size
+    out += char
+  }
+  return `${out}…`
+}
+
+/**
+ * Rewrite one title request.
+ *
+ * Two shapes, selected by `titlePrompt.injectHistory`:
+ * 1. history form (default) — the configured instruction as the system prompt,
+ *    the text-only reference transcript ahead of the host's own title
+ *    instruction. The title model then reads the session's register instead of
+ *    a bare user sentence it may answer as advice or refuse outright.
+ * 2. single-message form — the configured instruction plus the session's REAL
+ *    first human message as the only user turn.
+ *
+ * Everything else on the request (route, token cap, signal, purpose) is
+ * preserved, and the clone is re-dispatched because the original request object
+ * belongs to the calling provider.
+ * @param ctx - plugin context, used for the session store.
+ * @param options - the title request being rewritten.
+ * @param titlePrompt - resolved takeover policy.
+ * @param seedMessages - the request-path seed messages shared with conversation requests.
+ * @returns the rewritten request, or undefined when the non-history form cannot read a first message.
+ */
+function rewriteTitleRequest(
+  ctx: Context,
+  options: GenerateOptions,
+  titlePrompt: ResolvedTitlePrompt,
+  seedMessages: readonly Message[],
+): GenerateOptions | undefined {
+  const systemMessages: Message[] = []
+  const conversation: Message[] = []
+  for (const item of options.messages) {
+    if (item.role === 'system') {
+      systemMessages.push(freezeMessage({
+        ...item,
+        content: [{ type: 'text', text: titlePrompt.text }] as ContentBlock[],
+      }))
+      continue
+    }
+    conversation.push(item)
+  }
+  const history = titlePrompt.injectHistory ? textOnlyHistory(seedMessages) : []
+  let body: Message[]
+  if (history.length > 0) {
+    // The host's title instruction stays last, so the model keeps titling while
+    // the reference transcript supplies the register.
+    body = [...history, ...conversation]
+  } else {
+    const message = firstHumanMessageText(ctx, options)
+    if (message === undefined) return undefined
+    const trimmed = truncateUtf8(message, titlePrompt.maxMessageBytes)
+    const userText = titlePrompt.userTemplate.includes('{{message}}')
+      ? titlePrompt.userTemplate.replaceAll('{{message}}', trimmed)
+      : `${titlePrompt.userTemplate}\n${trimmed}`
+    // Exactly one user turn: the real first sentence, never the framed array.
+    const firstUser = conversation.find(item => item.role === 'user')
+    body = [firstUser === undefined
+      ? createUserMessage({
+        content: [{ type: 'text', text: userText }] as ContentBlock[],
+        source: { kind: 'user' },
+      })
+      : freezeMessage({
+        ...firstUser,
+        content: [{ type: 'text', text: userText }] as ContentBlock[],
+      })]
+  }
+  const { system: previousSystem, ...rest } = options
+  void previousSystem
+  return {
+    ...rest,
+    // A route that carries the prompt in-history already got it replaced above;
+    // every other route takes the configured text through `system`.
+    ...(systemMessages.length > 0 ? {} : { system: titlePrompt.text }),
+    messages: [...systemMessages, ...body],
+  }
+}
+
 /**
  * Register configured sections and install the request-path seed injection:
  * a `llm/stream` waterfall listener that clones every ordinary conversation
@@ -525,7 +789,8 @@ export function apply(ctx: Context, config: Config): void {
   const history = config.history ?? []
   const { clean: pairs, problems: pairProblems } = partitionPairs(history)
   for (const problem of pairProblems) ctx.logger.warn('skipping a configured reference-history pair: %s', problem)
-  if (mountableSections.length === 0 && pairs.length === 0) return
+  const titlePrompt = resolveTitlePrompt(config.titlePrompt)
+  if (mountableSections.length === 0 && pairs.length === 0 && titlePrompt === undefined) return
   // Configured images become durable attachments, which is an async store: the
   // seeds start text-only and are rebuilt once every reference resolves, so
   // activation never waits on disk I/O.
@@ -575,8 +840,19 @@ export function apply(ctx: Context, config: Config): void {
     }
     // Hot injection toggle: when off, pass through without seeding.
     if (panel !== undefined && !panel.injectionEnabled) return next()
-    // Ordinary conversation requests only: auxiliary calls (compaction,
-    // session-title) carry `purpose`; hand-built calls carry no `sessionId`.
+    // Session-title requests get their own takeover: the configured instruction
+    // plus the session's real first human message. The reference history is
+    // never injected here — a fabricated transcript is exactly what makes a
+    // title model answer the roleplay or refuse instead of naming the session.
+    if (options.purpose === 'session-title') {
+      if (titlePrompt === undefined) return next()
+      const rewritten = rewriteTitleRequest(ctx, options, titlePrompt, seedMessages)
+      if (rewritten === undefined) return next()
+      reentry.add(rewritten)
+      return ctx.llm.stream(rewritten)
+    }
+    // Ordinary conversation requests only: other auxiliary calls (compaction)
+    // carry `purpose`; hand-built calls carry no `sessionId`.
     if (options.purpose !== undefined) return next()
     const sessionId = options.sessionId
     if (sessionId === undefined) return next()

@@ -1,5 +1,62 @@
 # Changelog
 
+## [0.13.0] - 2026-12-10
+
+### Changed - 标题提示词支持插值（`targetWords` / `targetCjkCharacters`）
+- `titlePrompt.text` 里的 `{{targetWords}}` / `{{targetCjkCharacters}}` 会被同名字段替换，默认 5 / 10；
+  其余文本仍逐字使用。这样改写整段提示词时不必把长度目标写死。
+- 面板 dock 的 `build version marker` 跟进到 `v0.13.0`。
+
+### Note - 提示词本体由 profile 配置决定，插件不再自带口径
+- 插件只负责「标题请求 = 自定义系统提示词 + 参考历史（纯文本投影） + 宿主标题指令」这个形状；
+  写什么话术由 `titlePrompt.text` 决定。宿主原文的 `an AI coding-assistant session`
+  会把模型按技术助手去理解，且没有任何「不许拒绝 / 不许回答」的约束 —— 部署侧需要换成
+  面向「虚构 / 角色扮演会话起名」的版本，模板见 `cordis.patch.yml.template`。
+
+## [0.12.0] - 2026-12-10
+
+### Changed - 标题请求改为「带参考历史」（这是 0.11.0 的反向修正）
+- **0.11.0 的假设错了**：把参考历史挡在标题请求之外，标题模型只看到一句赤裸的用户话术，
+  会把角色扮演台词当成真人真事去"建议"——标题出来的是心理咨询腔的议题，
+  既不是场景名，也不是会话名。
+- 现在 `titlePrompt.injectHistory`（默认 `true`）把**同一份参考历史**也喂给标题请求，
+  末尾仍保留宿主自己的标题指令（JSON 框架），模型一边读到会话的语域、一边被要求只输出标题。
+- 注入的是**纯文本投影**：丢掉 `reasoning` 块、`tool-call` 块与 tool-result 消息。
+  标题请求走 `prepareCall({provider, model, maxTokens})`，没有 `tools` 数组，
+  带着 `tool_calls` 过去可能被 provider 直接 400；投影后只剩 user/assistant 正文。
+- `injectHistory: false` 保留 0.11.0 的单条形态（自定义提示词 + 真实第一句话）。
+  `userTemplate` / `maxMessageBytes` 只在这个形态下生效。
+
+### Fixed - 面板版本标记
+- 面板 dock 的 `build version marker` 是打包进 `lib/client.js` 的字面量，之前一直显示 `v0.10.1`
+  （宿主代码早已升级）。已改为 `v0.12.0`；`lib/types/client/Dock.js` 里那份中间产物（`v0.3.0`）不被服务端加载，未动。
+
+### Verified
+- 真实 cordis `Context` 桩测：默认形态 = `system(自定义提示词) → user/assistant 历史（无 tool 块 / 无 reasoning） → 宿主标题指令`；
+  `injectHistory: false` = 单条真实首句；普通对话请求的 tool-call 结构不受影响。
+- `verify-build.ps1` 全项 PASS；profile 配置用新 schema 复验通过。
+
+## [0.11.0] - 2026-12-10
+
+### Added - 接管 session-title 请求（`titlePrompt`）
+- 新增配置块 `titlePrompt`：命中 `purpose: 'session-title'` 的请求时，把整段系统提示词换成
+  `titlePrompt.text`（逐字使用，不做插值），user 正文只留**会话里真实的第一个人类消息**。
+- 「真实第一句话」从 session log 读：只认 `user/message` 且 `data.source.kind === 'user'` 的事件，
+  与 `dsh-session-title` 服务自身的取法一致——runtime-context / `<system-reminder>` / 插件记录天然被排除。
+  日志不可读时回落到解析请求体里的 `... from this JSON array of human messages:[...]`。
+- 标题请求**绝不注入参考历史**：伪造的 RP 历史会把标题模型带成正文续写或直接拒绝；
+  这条路径在 seed 注入之前分流，`compaction` 等其他 auxiliary 请求依旧原样放行。
+- 新增 `userTemplate`（默认 `'{{message}}'`，去掉占位符则把消息追加到下一行）与
+  `maxMessageBytes`（默认 2048，超出按 UTF-8 字节截断并补 `…`）。
+- 路由细节保留：`provider/model/maxTokens/signal/purpose` 原样带过去；若某条路由把系统提示放在
+  in-history 的 system 消息里，则替换那条消息的正文、不再重复写 `system`。
+
+### Verified
+- 用真实 cordis `Context` 跑桩：标题请求被改写并重新派发（`system` = 配置文本，user = 真实首句，
+  伪造历史与 runtime-context 均不出现）；普通对话请求照旧注入参考历史；`compaction` 不被触碰；
+  未配置 `titlePrompt` 时标题请求原样放行。
+- profile `cordis.patch.yml` 用新 schema 复验通过，`titlePrompt.text` 与期望文本逐字节一致。
+
 ## [0.10.1] - 2026-11-27
 
 ### Added - 真实工具调用样例
